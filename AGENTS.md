@@ -12,7 +12,7 @@ Greasy Fork 通过 GitHub webhook 同步代码，webhook 只监听 Release 事�
    `gh release create v<版本> chatgpt-table-of-contents.user.js --target main --title v<版本> --notes "<说明>"`
 4. 验收：`curl -sL https://greasyfork.org/scripts/589167-chatgpt-table-of-contents.json` 返回的 `version` 在数秒内变为新版本。
 
-Greasy Fork 页面的中英文简介在 Greasy Fork 后台单独维护，不随 README 同步。简介中的截图直接引用 `main` 分支的 `assets/` 文件，改名或移动会导致该页图片失效。
+Greasy Fork 页面的中英文简介在 Greasy Fork 后台单独维护，不随 README 同步。
 
 ## 验证
 
