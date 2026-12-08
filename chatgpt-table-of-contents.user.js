@@ -25,6 +25,7 @@
   const TURN_SELECTOR = `[${TURN_KEY_ATTRIBUTE}]`;
   const MESSAGE_IDS_ATTRIBUTE = "data-chatgpt-search-message-ids";
   const BUBBLE_SELECTOR = "[data-user-message-bubble]";
+  const USER_ROLE_SELECTOR = '[data-conversation-role="user"]';
   const HEADER_SELECTOR = "header[data-app-shell-titlebar]";
   const CONVERSATION_ATTRIBUTE = "data-chatgpt-selection-conversation-id";
   const LOCAL_OWNER_PREFIX = "local-";
@@ -211,7 +212,18 @@
   const numericEntityPattern = /&#(?:x([0-9a-f]+)|(\d+));/gi;
   const citationPattern = /\uE200[^\uE201]*\uE201/g;
   const lineMarkerPattern = /^\s*(?:#{1,6}\s+|>+\s*|[-*+]\s+)/;
+  // App mentions such as deep research render as chips, not as text.
+  const appLinkPattern = /\[[^\]\n]*\]\(app:\/\/[^)\n]*\)/g;
   const markdownLinkPattern = /!?\[([^\]\n]*)\]\([^)\n]*\)/g;
+  const hardBreakPattern = /\\\s*$/;
+  // Escaped punctuation is swapped for private-use stand-ins while markdown
+  // syntax is stripped, so the syntax patterns never match it.
+  const markdownEscapePattern = /\\([!-/:-@[-`{-~])/g;
+  const escapedStandInPattern = /[\uE021-\uE07E]/g;
+  const ESCAPE_STAND_IN_OFFSET = 0xe000;
+  // A reply to selected text quotes the selections under headings and puts
+  // the request, which is all the bubble shows, under the last one.
+  const selectionRequestPattern = /^#{1,6}[^\S\n]+My request:[^\S\n]*$/gm;
   const inlineCodePattern = /`([^`\n]+)`/g;
   const emphasisPattern = /(\*\*|~~)(\S(?:.*?\S)?)\1/g;
 
@@ -271,33 +283,55 @@
     return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : match;
   }
 
-  function getTextLabel(raw) {
-    const text = raw
-      .replace(numericEntityPattern, decodeNumericEntity)
-      .replace(mediaPointerPattern, " ")
-      .replace(filePointerPattern, " ")
-      .replace(citationPattern, "");
-
+  function getFirstLine(text) {
     for (const line of text.split("\n")) {
-      const label = line
-        .replace(lineMarkerPattern, "")
-        .replace(markdownLinkPattern, "$1")
-        .replace(inlineCodePattern, "$1")
-        .replace(emphasisPattern, "$2")
-        .replace(/\s+/g, " ")
-        .trim();
+      const label = line.replace(/\s+/g, " ").trim();
       if (label) return truncateLabel(label);
     }
     return "";
   }
 
-  function getBubbleLabel(bubble) {
-    if (!bubble) return "";
+  // Labels read like the rendered message: markdown syntax is dropped and
+  // escaped characters, which the composer uses for literal input, are kept.
+  function getTextLabel(raw, markdown) {
+    let text = raw
+      .replace(numericEntityPattern, decodeNumericEntity)
+      .replace(mediaPointerPattern, " ")
+      .replace(filePointerPattern, " ")
+      .replace(citationPattern, "")
+      .replace(appLinkPattern, "");
+    if (markdown) {
+      text = text.replace(markdownEscapePattern, (_, char) =>
+        String.fromCharCode(char.charCodeAt(0) + ESCAPE_STAND_IN_OFFSET),
+      );
+    }
 
-    const label = getTextLabel(bubble.innerText || bubble.textContent || "");
-    if (label) return label;
-    if (bubble.querySelector("img")) return getStrings().image;
+    for (const line of text.split("\n")) {
+      let label = line
+        .replace(lineMarkerPattern, "")
+        .replace(markdownLinkPattern, "$1")
+        .replace(inlineCodePattern, "$1")
+        .replace(emphasisPattern, "$2");
+      if (markdown) {
+        label = label
+          .replace(hardBreakPattern, "")
+          .replace(escapedStandInPattern, (char) =>
+            String.fromCharCode(char.charCodeAt(0) - ESCAPE_STAND_IN_OFFSET),
+          );
+      }
+      label = getFirstLine(label);
+      if (label) return label;
+    }
     return "";
+  }
+
+  // A prompt with only attachments has no text bubble.
+  function getRenderedPromptLabel(turn) {
+    const label = getFirstLine(
+      turn.querySelector(BUBBLE_SELECTOR)?.innerText ?? "",
+    );
+    if (label) return label;
+    return turn.querySelector("img") ? getStrings().image : "";
   }
 
   function getMessageText(message) {
@@ -307,8 +341,18 @@
       : "";
   }
 
+  function getPromptText(message) {
+    const text = getMessageText(message);
+    if (!message.metadata?.targeted_reply_source_message_id) return text;
+    const heading = Array.from(text.matchAll(selectionRequestPattern)).at(-1);
+    return heading ? text.slice(heading.index + heading[0].length) : text;
+  }
+
   function getPromptLabel(message) {
-    const label = getTextLabel(getMessageText(message));
+    const label = getTextLabel(
+      getPromptText(message),
+      message.metadata?.serialization_metadata?.render_format === "markdown",
+    );
     if (label) return label;
 
     const fileNames = (message.metadata?.attachments ?? [])
@@ -345,7 +389,7 @@
   function getAssistantLabel(message) {
     return message.author?.role === "assistant" &&
       VISIBLE_CONTENT_TYPES.has(message.content?.content_type)
-      ? getTextLabel(getMessageText(message))
+      ? getTextLabel(getMessageText(message), true)
       : "";
   }
 
@@ -520,6 +564,10 @@
     return turn.getAttribute(TURN_KEY_ATTRIBUTE);
   }
 
+  function isPromptTurn(turn) {
+    return turn.querySelector(USER_ROLE_SELECTOR) !== null;
+  }
+
   function getTurnOwner(turn) {
     return turn
       .querySelector(`[${CONVERSATION_ATTRIBUTE}]`)
@@ -602,8 +650,8 @@
     for (const turn of turns) {
       const key = getTurnKey(turn);
       if (mapping?.[key]) continue;
-      if (!domLabels.has(key)) {
-        const label = getBubbleLabel(turn.querySelector(BUBBLE_SELECTOR));
+      if (!domLabels.has(key) && isPromptTurn(turn)) {
+        const label = getRenderedPromptLabel(turn);
         if (label) domLabels.set(key, label);
       }
       const attempts = refetchAttempts.get(key) ?? 0;
@@ -642,7 +690,7 @@
 
       const item = {
         id: key,
-        kind: turn.querySelector(BUBBLE_SELECTOR) ? "prompt" : "update",
+        kind: isPromptTurn(turn) ? "prompt" : "update",
         label: domLabels.get(key) || "",
         time: null,
       };
@@ -1055,9 +1103,13 @@
 
     const controller = new AbortController();
     jumpController = controller;
-    jumpTo(id, controller.signal).catch((error) => {
-      if (!controller.signal.aborted) console.error(LOG_PREFIX, error);
-    });
+    jumpTo(id, controller.signal)
+      .catch((error) => {
+        if (!controller.signal.aborted) console.error(LOG_PREFIX, error);
+      })
+      .finally(() => {
+        if (jumpController === controller) jumpController = null;
+      });
   }
 
   function renderView() {
@@ -1131,31 +1183,47 @@
     applyActiveState();
   }
 
+  // A selected entry stays active while it is in view, so a short turn
+  // below the reading line keeps the entry the reader asked for. Scrolling
+  // it out of view by any means hands tracking back to the reading line.
+  function isLockedInView(scroller) {
+    if (!items.some((item) => item.id === lockedItemId)) return false;
+    if (jumpController) return true;
+
+    const target = findAnchorElement(scroller, lockedItemId);
+    if (!target) return false;
+    const rect = scroller.getBoundingClientRect();
+    const top = target.getBoundingClientRect().top;
+    return top >= rect.top && top < rect.bottom;
+  }
+
   function updateActive() {
     activeFrame = 0;
     if (!root) return;
-    if (lockedItemId && items.some((item) => item.id === lockedItemId)) {
-      setActiveItem(lockedItemId);
-      return;
-    }
 
     const scroller = getScroller();
     if (!scroller) return;
+    if (lockedItemId) {
+      if (isLockedInView(scroller)) {
+        setActiveItem(lockedItemId);
+        return;
+      }
+      lockedItemId = null;
+    }
     const anchors = getRenderedAnchors(
       getRenderedTurns(scroller),
       new Set(items.map((item) => item.id)),
     );
     if (anchors.length === 0) return;
 
-    const atEnd =
-      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2;
-    if (atEnd) {
-      setActiveItem(anchors[anchors.length - 1].id);
-      return;
-    }
-
+    // The last entries can never scroll up to the middle, so the reading
+    // line moves down as the end approaches and reaches the bottom there.
     const rect = scroller.getBoundingClientRect();
-    const readingLine = rect.top + rect.height / 2;
+    const half = rect.height / 2;
+    const remaining =
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    const readingLine =
+      rect.top + half + half * Math.max(0, 1 - remaining / half);
     if (anchors[0].element.getBoundingClientRect().top > readingLine) {
       const index = items.findIndex((item) => item.id === anchors[0].id);
       setActiveItem(items[Math.max(index - 1, 0)].id);
