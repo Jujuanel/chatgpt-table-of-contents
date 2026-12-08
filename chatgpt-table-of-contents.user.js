@@ -2,9 +2,9 @@
 // @name         ChatGPT Table of Contents
 // @name:zh-CN   ChatGPT 对话目录
 // @namespace    https://github.com/Jujuanel/chatgpt-table-of-contents
-// @version      2.1.2
-// @description  Show a native-style Table of contents on the right of ChatGPT conversations, starting from the first prompt and covering the whole conversation.
-// @description:zh-CN 在 ChatGPT 网页版右侧显示对话目录，从第一条提问开始，覆盖整个对话。参考网页版原生样式实现。
+// @version      2.2.0
+// @description  Show a native-style table of contents on the right of ChatGPT conversations, covering every prompt and scheduled task update from the start of the conversation.
+// @description:zh-CN 在 ChatGPT 网页版右侧显示对话目录，从第一条提问开始覆盖整个对话的提问与定时任务更新。参考网页版原生样式实现。
 // @author       Jujuanel
 // @license      MIT
 // @match        https://chatgpt.com/*
@@ -19,23 +19,47 @@
 
   const ROOT_ID = "chatgpt-table-of-contents";
   const STYLE_ID = `${ROOT_ID}-style`;
+  const LOG_PREFIX = "[ChatGPT Table of Contents]";
   const SCROLLER_SELECTOR = ".thread-scroll-container";
-  const TURN_SELECTOR = "[data-turn-key]";
+  const TURN_KEY_ATTRIBUTE = "data-turn-key";
+  const TURN_SELECTOR = `[${TURN_KEY_ATTRIBUTE}]`;
+  const MESSAGE_IDS_ATTRIBUTE = "data-chatgpt-search-message-ids";
   const BUBBLE_SELECTOR = "[data-user-message-bubble]";
   const HEADER_SELECTOR = "header[data-app-shell-titlebar]";
   const CONVERSATION_ATTRIBUTE = "data-chatgpt-selection-conversation-id";
   const LOCAL_OWNER_PREFIX = "local-";
-  const CONVERSATION_PATH_PATTERN = /\/c\/([0-9a-f-]{36})(?:[/?#]|$)/i;
+  const CONVERSATION_PATH_PATTERN = /\/c\/([^/?#]+)/;
+  const SERVER_ID_PATTERN = /^[0-9a-f-]{36}$/i;
   const VISIBLE_CONTENT_TYPES = new Set(["text", "multimodal_text"]);
-  const LABEL_LIMIT = 60;
+  const LABEL_LIMIT = 200;
   const CLOSE_DELAY = 250;
-  const SCROLL_OFFSET = 16;
   const EDGE_OFFSET = 16;
-  const SEEK_TIMEOUT = 8000;
+  // Earlier history loads one page at a time while the transcript sits at
+  // its top, so long conversations need several round trips.
+  const SEEK_TIMEOUT = 30000;
+  const NATIVE_SCROLL_TIMEOUT = 2000;
+  const SETTLE_QUIET = 400;
+  const SETTLE_TIMEOUT = 3000;
   const REFETCH_DELAY = 800;
+  const REFETCH_ATTEMPTS = 3;
+  const LOAD_RETRY_DELAY = 2000;
+  const LOAD_RETRIES = 5;
   const HIGHLIGHT_HOLD = 1200;
   const HIGHLIGHT_FADE = 400;
   const desktop = window.matchMedia("(min-width: 1024px)");
+
+  const STRINGS = {
+    en: {
+      prompt: (number) => `Prompt ${number}`,
+      update: "Scheduled update",
+      image: "Image",
+    },
+    zh: {
+      prompt: (number) => `提问 ${number}`,
+      update: "定时任务更新",
+      image: "图片",
+    },
+  };
 
   const STYLE = `
     #${ROOT_ID} {
@@ -72,7 +96,10 @@
         transparent
       );
       cursor: pointer;
-      transition: all 150ms cubic-bezier(0.4, 0, 0.2, 1);
+      transition: background-color 150ms cubic-bezier(0.4, 0, 0.2, 1);
+    }
+    #${ROOT_ID} .ctoc-marker[data-kind="update"] {
+      width: 10px;
     }
     #${ROOT_ID} .ctoc-marker:hover {
       background-color: var(--color-token-text-secondary);
@@ -87,17 +114,20 @@
       z-index: 10;
       min-width: 240px;
       max-width: 340px;
-      padding: 6px 0;
+      padding: var(--app-menu-gutter, 10px);
       border-radius: 16px;
-      background-color: var(--color-token-main-surface-primary);
+      background-color: color-mix(
+        in oklab,
+        var(--color-surface-elevated-secondary) 90%,
+        transparent
+      );
       box-shadow:
-        0 8px 16px 0 rgba(0, 0, 0, 0.08),
-        0 0 1px 0 rgba(0, 0, 0, 0.62);
+        0 0 0 var(--dropdown-overlay-ring-width, 0.5px)
+          var(--color-border-overlay),
+        var(--shadow-dropdown-overlay);
+      backdrop-filter: blur(var(--blur-sm, 8px));
       transform: translateY(-50%);
       user-select: none;
-    }
-    :root[data-theme="dark"] #${ROOT_ID} .ctoc-panel {
-      background-color: #353535;
     }
     #${ROOT_ID} .ctoc-menu {
       display: flex;
@@ -105,22 +135,23 @@
       margin: 0;
       padding: 0;
       overflow-y: auto;
+      overscroll-behavior: contain;
       list-style: none;
     }
     #${ROOT_ID} .ctoc-item {
       display: flex;
       align-items: center;
-      width: calc(100% - 12px);
-      min-height: 40px;
-      margin: 0 6px;
-      padding: 8px 10px;
+      gap: 8px;
+      width: 100%;
+      min-height: var(--app-menu-item-height, 36px);
+      padding: var(--app-menu-item-padding, 6px 10px);
       border: 0;
-      border-radius: 10px;
+      border-radius: 12px;
       background: transparent;
       color: var(--color-token-text-primary);
       font: inherit;
-      font-size: 16px;
-      line-height: 24px;
+      font-size: var(--text-sm, 14px);
+      line-height: 20px;
       text-align: start;
       cursor: pointer;
       outline: none;
@@ -129,6 +160,17 @@
     #${ROOT_ID} .ctoc-item:focus-visible,
     #${ROOT_ID} .ctoc-item[data-active] {
       background-color: var(--color-background-primary-ghost-hover);
+    }
+    #${ROOT_ID} .ctoc-time {
+      flex-shrink: 0;
+      color: var(--color-token-text-tertiary);
+      font-variant-numeric: tabular-nums;
+    }
+    #${ROOT_ID} .ctoc-label {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     ${BUBBLE_SELECTOR}[data-ctoc-highlight] {
       transition: background-color ${HIGHLIGHT_FADE}ms ease;
@@ -139,12 +181,6 @@
         var(--color-background-user-message),
         var(--color-background-accent-action) 30%
       );
-    }
-    #${ROOT_ID} .ctoc-label {
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
     }
   `;
 
@@ -157,65 +193,102 @@
   let closeTimer = 0;
   let updateFrame = 0;
   let activeFrame = 0;
-  let jumpFrame = 0;
-  let jumpRequest = 0;
+  let jumpController = null;
   let renderedSignature = "";
   let observedScroller = null;
   let accessToken = null;
   let highlightedBubble = null;
   let highlightTimer = 0;
+  let turnListWarningShown = false;
   let conversation = createConversationState(null);
   const ownerAliases = new Map();
+  const timeFormats = new Map();
 
   const resizeObserver = new ResizeObserver(() => positionRoot());
   const mediaPointerPattern =
     /\[media pointer=(?:"[^"\n]*"|'[^'\n]*'|[^\]\n]+)\]?/gi;
   const filePointerPattern = /\b(?:sediment|file):\/\/[^\s\]]+/gi;
   const numericEntityPattern = /&#(?:x([0-9a-f]+)|(\d+));/gi;
+  const citationPattern = /\uE200[^\uE201]*\uE201/g;
+  const lineMarkerPattern = /^\s*(?:#{1,6}\s+|>+\s*|[-*+]\s+)/;
+  const markdownLinkPattern = /!?\[([^\]\n]*)\]\([^)\n]*\)/g;
+  const inlineCodePattern = /`([^`\n]+)`/g;
+  const emphasisPattern = /(\*\*|~~)(\S(?:.*?\S)?)\1/g;
 
   function createConversationState(id) {
     return {
       id,
       mapping: null,
-      currentNode: null,
+      items: [],
       loading: false,
-      reloadQueued: false,
+      loadFailures: 0,
       refetchTimer: 0,
-      requestedKeys: new Set(),
+      refetchAttempts: new Map(),
       domLabels: new Map(),
     };
   }
 
+  // A new chat first lives at a client-side id (local-…) until the server
+  // assigns the real one.
   function getConversationId() {
-    return location.pathname.match(CONVERSATION_PATH_PATTERN)?.[1] || null;
+    const segment = location.pathname.match(CONVERSATION_PATH_PATTERN)?.[1];
+    return segment ? decodeURIComponent(segment) : null;
   }
 
-  function truncateLabel(text) {
-    const label = text.trim();
+  function getLanguage() {
+    return document.documentElement.lang || navigator.language;
+  }
+
+  function getStrings() {
+    return getLanguage().toLowerCase().startsWith("zh")
+      ? STRINGS.zh
+      : STRINGS.en;
+  }
+
+  function formatTime(timestamp) {
+    const language = getLanguage();
+    let format = timeFormats.get(language);
+    if (!format) {
+      format = new Intl.DateTimeFormat(language, {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      timeFormats.set(language, format);
+    }
+    return format.format(timestamp);
+  }
+
+  function truncateLabel(label) {
     return label.length > LABEL_LIMIT
-      ? `${label.slice(0, LABEL_LIMIT - 3)}...`
+      ? `${label.slice(0, LABEL_LIMIT - 1)}…`
       : label;
   }
 
+  function decodeNumericEntity(match, hex, decimal) {
+    const codePoint = Number.parseInt(hex ?? decimal, hex ? 16 : 10);
+    return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : match;
+  }
+
   function getTextLabel(raw) {
-    const clean = raw
-      .replace(numericEntityPattern, (_, hex, decimal) =>
-        String.fromCodePoint(Number.parseInt(hex ?? decimal, hex ? 16 : 10)),
-      )
+    const text = raw
+      .replace(numericEntityPattern, decodeNumericEntity)
       .replace(mediaPointerPattern, " ")
-      .replace(filePointerPattern, " ");
+      .replace(filePointerPattern, " ")
+      .replace(citationPattern, "");
 
-    const heading = clean.match(/^#{1,3}\s+(.+)$/m)?.[1];
-    const firstContentLine =
-      heading ||
-      clean
-        .split(/\n+/)
-        .find((line) => line.trim().length > 0)
-        ?.replace(/^\s*>+\s*/, "")
-        .replace(/^\s*[-*+]\s+/, "") ||
-      "";
-
-    return truncateLabel(firstContentLine);
+    for (const line of text.split("\n")) {
+      const label = line
+        .replace(lineMarkerPattern, "")
+        .replace(markdownLinkPattern, "$1")
+        .replace(inlineCodePattern, "$1")
+        .replace(emphasisPattern, "$2")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (label) return truncateLabel(label);
+    }
+    return "";
   }
 
   function getBubbleLabel(bubble) {
@@ -223,26 +296,32 @@
 
     const label = getTextLabel(bubble.innerText || bubble.textContent || "");
     if (label) return label;
-    if (bubble.querySelector("img")) return "Image upload";
+    if (bubble.querySelector("img")) return getStrings().image;
     return "";
   }
 
-  function getApiMessageLabel(message) {
-    const parts = Array.isArray(message.content?.parts)
-      ? message.content.parts
-      : [];
-    const label = getTextLabel(
-      parts.filter((part) => typeof part === "string").join("\n"),
-    );
+  function getMessageText(message) {
+    const parts = message.content?.parts;
+    return Array.isArray(parts)
+      ? parts.filter((part) => typeof part === "string").join("\n")
+      : "";
+  }
+
+  function getPromptLabel(message) {
+    const label = getTextLabel(getMessageText(message));
     if (label) return label;
+
+    const fileNames = (message.metadata?.attachments ?? [])
+      .map((attachment) => attachment?.name)
+      .filter(Boolean);
+    if (fileNames.length > 0) return truncateLabel(fileNames.join(", "));
     if (
-      parts.some(
+      message.content?.parts?.some(
         (part) => part?.content_type === "image_asset_pointer",
       )
     ) {
-      return "Image upload";
+      return getStrings().image;
     }
-    if (message.metadata?.attachments?.length) return "File upload";
     return "";
   }
 
@@ -252,6 +331,22 @@
       VISIBLE_CONTENT_TYPES.has(message.content?.content_type) &&
       !message.metadata?.is_visually_hidden_from_conversation
     );
+  }
+
+  // Scheduled tasks post their runs as assistant messages without a prompt.
+  function isScheduledMessage(message) {
+    return (
+      message?.author?.role === "assistant" &&
+      Boolean(message.metadata?.async_source) &&
+      !message.metadata?.is_visually_hidden_from_conversation
+    );
+  }
+
+  function getAssistantLabel(message) {
+    return message.author?.role === "assistant" &&
+      VISIBLE_CONTENT_TYPES.has(message.content?.content_type)
+      ? getTextLabel(getMessageText(message))
+      : "";
   }
 
   function enableOverflowTitle(label) {
@@ -310,68 +405,109 @@
     let response = await send(false);
     if (response.status === 401) response = await send(true);
     if (!response.ok) {
-      throw new Error(
+      const error = new Error(
         `Conversation request failed: HTTP ${response.status}`,
       );
+      error.status = response.status;
+      error.retryAfter =
+        Number(response.headers.get("Retry-After")) * 1000 || 0;
+      throw error;
     }
     return response.json();
   }
 
   async function loadConversation() {
     const state = conversation;
-    if (!state.id) return;
-    if (state.loading) {
-      state.reloadQueued = true;
-      return;
-    }
+    if (!SERVER_ID_PATTERN.test(state.id ?? "") || state.loading) return;
 
     state.loading = true;
     try {
       const data = await requestConversation(state.id);
       if (state !== conversation) return;
+      state.loadFailures = 0;
       state.mapping = data.mapping;
-      state.currentNode = data.current_node;
+      state.items = getBranchItems(data.mapping, data.current_node);
       scheduleUpdate();
     } catch (error) {
-      console.error("[ChatGPT Table of Contents]", error);
+      // The full conversation endpoint is rate limited separately (429 with
+      // Retry-After); rate limits, server errors and network failures pass.
+      const transient =
+        !error.status || error.status === 429 || error.status >= 500;
+      if (
+        state === conversation &&
+        transient &&
+        state.loadFailures < LOAD_RETRIES
+      ) {
+        const delay =
+          error.retryAfter || LOAD_RETRY_DELAY * 2 ** state.loadFailures;
+        state.loadFailures += 1;
+        console.warn(
+          LOG_PREFIX,
+          `${error.message}; retrying in ${Math.ceil(delay / 1000)}s`,
+        );
+        scheduleRefetch(delay);
+      } else {
+        console.error(LOG_PREFIX, error);
+      }
     } finally {
       state.loading = false;
-      if (state === conversation && state.reloadQueued) {
-        state.reloadQueued = false;
-        loadConversation();
-      }
     }
   }
 
-  function scheduleRefetch() {
+  function scheduleRefetch(delay) {
     const state = conversation;
     if (!state.id || state.refetchTimer) return;
 
     state.refetchTimer = window.setTimeout(() => {
       state.refetchTimer = 0;
       if (state === conversation) loadConversation();
-    }, REFETCH_DELAY);
+    }, delay);
   }
 
-  function getBranchPath(anchorId) {
-    const { mapping, currentNode } = conversation;
-    const currentPath = new Set();
-    for (let id = currentNode; id; id = mapping[id]?.parent) {
-      currentPath.add(id);
-    }
-
-    const start = anchorId && mapping[anchorId] ? anchorId : currentNode;
+  // Entries along the current branch: visible prompts, and the runs of
+  // scheduled tasks, which post assistant messages without a prompt.
+  function getBranchItems(mapping, leafId) {
     const path = [];
-    for (let id = start; id; id = mapping[id]?.parent) path.unshift(id);
-    for (let id = start; ; ) {
-      const children = mapping[id]?.children || [];
-      if (children.length === 0) break;
-      id =
-        children.find((child) => currentPath.has(child)) ??
-        children[children.length - 1];
-      path.push(id);
+    for (let id = leafId; id; id = mapping[id]?.parent) path.unshift(id);
+
+    const branchItems = [];
+    let run = null;
+    for (const id of path) {
+      const message = mapping[id]?.message;
+      if (!message) continue;
+
+      if (isVisibleUserMessage(message)) {
+        branchItems.push({
+          id,
+          kind: "prompt",
+          label: getPromptLabel(message),
+          time: null,
+        });
+        run = null;
+        continue;
+      }
+
+      // A run can post follow-up notices under the same exchange; they stay
+      // in the entry of the run.
+      const exchange = message.metadata?.turn_exchange_id;
+      if (run && exchange && exchange === run.exchange) {
+        run.item.label ||= getAssistantLabel(message);
+        continue;
+      }
+
+      run = null;
+      if (!isScheduledMessage(message)) continue;
+      const item = {
+        id,
+        kind: "update",
+        label: getAssistantLabel(message),
+        title: message.metadata.automation_title || "",
+        time: message.create_time ? message.create_time * 1000 : null,
+      };
+      branchItems.push(item);
+      run = { item, exchange };
     }
-    return path;
+    return branchItems;
   }
 
   function getScroller() {
@@ -380,26 +516,29 @@
     );
   }
 
+  function getTurnKey(turn) {
+    return turn.getAttribute(TURN_KEY_ATTRIBUTE);
+  }
+
   function getTurnOwner(turn) {
     return turn
       .querySelector(`[${CONVERSATION_ATTRIBUTE}]`)
       ?.getAttribute(CONVERSATION_ATTRIBUTE);
   }
 
+  // Turns of a chat started in this page keep its client-side id as owner
+  // until reload; once the chat gets its server id the two are aliased.
   function belongsToConversation(turn) {
     const owner = getTurnOwner(turn);
-    return (
-      !owner ||
-      owner === conversation.id ||
-      ownerAliases.get(owner) === conversation.id
-    );
+    if (!owner || owner === conversation.id) return true;
+    return ownerAliases.has(owner)
+      ? ownerAliases.get(owner) === conversation.id
+      : owner.startsWith(LOCAL_OWNER_PREFIX);
   }
 
   function getKeyedTurns(scroller) {
     return scroller
-      ? Array.from(scroller.querySelectorAll(TURN_SELECTOR)).filter((turn) =>
-          turn.getAttribute("data-turn-key"),
-        )
+      ? Array.from(scroller.querySelectorAll(TURN_SELECTOR)).filter(getTurnKey)
       : [];
   }
 
@@ -407,95 +546,123 @@
     return getKeyedTurns(scroller).filter(belongsToConversation);
   }
 
-  // A conversation started from the new-chat page keeps a client-side owner
-  // id until reload. Its turn keys are message ids, so a turn found in the
-  // conversation mapping ties that owner to the conversation.
-  function resolveLocalOwners(scroller) {
-    const { id, mapping, requestedKeys } = conversation;
-    if (!id || !mapping) return;
-
-    let hasUnknownTurn = false;
-    for (const turn of getKeyedTurns(scroller)) {
-      const owner = getTurnOwner(turn);
-      if (!owner?.startsWith(LOCAL_OWNER_PREFIX) || ownerAliases.has(owner)) {
-        continue;
+  // Message ids shown inside a turn, starting with the turn key.
+  function getTurnMessageIds(turn) {
+    const ids = new Set([getTurnKey(turn)]);
+    for (const element of turn.querySelectorAll(`[${MESSAGE_IDS_ATTRIBUTE}]`)) {
+      for (const id of element.getAttribute(MESSAGE_IDS_ATTRIBUTE).split(/\s+/)) {
+        if (id) ids.add(id);
       }
+    }
+    return Array.from(ids);
+  }
+
+  // Elements that start an entry: the turn it opens, or the message inside
+  // a turn that ChatGPT merged with an earlier one.
+  function getRenderedAnchors(turns, itemIds) {
+    const anchors = [];
+    for (const turn of turns) {
+      const seen = new Set();
       const key = getTurnKey(turn);
-      if (mapping[key]) {
-        ownerAliases.set(owner, id);
-      } else if (!requestedKeys.has(key)) {
-        requestedKeys.add(key);
-        hasUnknownTurn = true;
+      if (itemIds.has(key)) {
+        seen.add(key);
+        anchors.push({ id: key, element: turn });
+      }
+      for (const element of turn.querySelectorAll(
+        `[${MESSAGE_IDS_ATTRIBUTE}]`,
+      )) {
+        for (const id of element
+          .getAttribute(MESSAGE_IDS_ATTRIBUTE)
+          .split(/\s+/)) {
+          if (!itemIds.has(id) || seen.has(id)) continue;
+          seen.add(id);
+          anchors.push({ id, element });
+        }
+      }
+    }
+    return anchors;
+  }
+
+  function findAnchorElement(scroller, id) {
+    const escaped = CSS.escape(id);
+    return (
+      scroller.querySelector(
+        `${TURN_SELECTOR}[${TURN_KEY_ATTRIBUTE}="${escaped}"]`,
+      ) ?? scroller.querySelector(`[${MESSAGE_IDS_ATTRIBUTE}~="${escaped}"]`)
+    );
+  }
+
+  // Turns created after the last fetch are listed from the page until a
+  // refetch brings them into the mapping. The server may store a new message
+  // only after the page shows it, so each one is retried a few times.
+  function collectRenderedTurns(turns) {
+    const { mapping, domLabels, refetchAttempts } = conversation;
+    let attempt = -1;
+
+    for (const turn of turns) {
+      const key = getTurnKey(turn);
+      if (mapping?.[key]) continue;
+      if (!domLabels.has(key)) {
+        const label = getBubbleLabel(turn.querySelector(BUBBLE_SELECTOR));
+        if (label) domLabels.set(key, label);
+      }
+      const attempts = refetchAttempts.get(key) ?? 0;
+      if (
+        mapping &&
+        !conversation.loading &&
+        !conversation.refetchTimer &&
+        attempts < REFETCH_ATTEMPTS
+      ) {
+        refetchAttempts.set(key, attempts + 1);
+        attempt = Math.max(attempt, attempts);
       }
     }
 
-    if (hasUnknownTurn) scheduleRefetch();
-  }
-
-  function getTurnKey(turn) {
-    return turn.getAttribute("data-turn-key");
-  }
-
-  function findTurn(scroller, id) {
-    return scroller.querySelector(
-      `${TURN_SELECTOR}[data-turn-key="${CSS.escape(id)}"]`,
-    );
+    if (attempt >= 0) scheduleRefetch(REFETCH_DELAY * 2 ** attempt);
   }
 
   function buildItems(turns) {
     const { mapping, domLabels } = conversation;
-    const renderedKeys = turns.map(getTurnKey);
-    const nextItems = [];
+    const nextItems = [...conversation.items];
+    const itemIds = new Set(nextItems.map((item) => item.id));
+    const indexOf = (id) => nextItems.findIndex((item) => item.id === id);
 
-    if (mapping) {
-      const anchorId = renderedKeys.findLast((key) => mapping[key]);
-      for (const id of getBranchPath(anchorId)) {
-        const message = mapping[id]?.message;
-        if (!isVisibleUserMessage(message)) continue;
-        nextItems.push({
-          id,
-          label: getApiMessageLabel(message) || domLabels.get(id) || "",
-        });
+    let previousId = null;
+    let waiting = [];
+    for (const turn of turns) {
+      const key = getTurnKey(turn);
+      if (mapping?.[key]) {
+        const ids = getTurnMessageIds(turn).filter((id) => itemIds.has(id));
+        if (ids.length === 0) continue;
+        nextItems.splice(indexOf(ids[0]), 0, ...waiting);
+        waiting = [];
+        previousId = ids[ids.length - 1];
+        continue;
+      }
+
+      const item = {
+        id: key,
+        kind: turn.querySelector(BUBBLE_SELECTOR) ? "prompt" : "update",
+        label: domLabels.get(key) || "",
+        time: null,
+      };
+      itemIds.add(key);
+      if (previousId) {
+        nextItems.splice(indexOf(previousId) + 1, 0, item);
+        previousId = key;
+      } else {
+        waiting.push(item);
       }
     }
-
-    const indexOf = (key) => nextItems.findIndex((item) => item.id === key);
-    renderedKeys.forEach((key, position) => {
-      if (indexOf(key) >= 0) return;
-
-      const item = { id: key, label: domLabels.get(key) || "" };
-      const previousKey = renderedKeys
-        .slice(0, position)
-        .findLast((candidate) => indexOf(candidate) >= 0);
-      const nextKey = renderedKeys
-        .slice(position + 1)
-        .find((candidate) => indexOf(candidate) >= 0);
-      if (previousKey) nextItems.splice(indexOf(previousKey) + 1, 0, item);
-      else if (nextKey) nextItems.splice(indexOf(nextKey), 0, item);
-      else nextItems.push(item);
-    });
-
-    nextItems.forEach((item, index) => {
-      if (!item.label) item.label = `Prompt ${index + 1}`;
-    });
+    nextItems.push(...waiting);
     return nextItems;
   }
 
-  function collectRenderedTurns(turns) {
-    const { mapping, domLabels, requestedKeys } = conversation;
-    let hasUnknownTurn = false;
-
-    for (const turn of turns) {
-      const key = getTurnKey(turn);
-      const label = getBubbleLabel(turn.querySelector(BUBBLE_SELECTOR));
-      if (label) domLabels.set(key, label);
-      if (mapping && !mapping[key] && !requestedKeys.has(key)) {
-        requestedKeys.add(key);
-        hasUnknownTurn = true;
-      }
-    }
-
-    if (hasUnknownTurn) scheduleRefetch();
+  function getItemLabel(item, index) {
+    if (item.label) return item.label;
+    if (item.title) return item.title;
+    const strings = getStrings();
+    return item.kind === "update" ? strings.update : strings.prompt(index + 1);
   }
 
   function isPanelOpen() {
@@ -628,35 +795,6 @@
     revealWithin(root.querySelector(".ctoc-menu"), menuButtons[activeIndex]);
   }
 
-  function cancelJump() {
-    jumpRequest += 1;
-    if (jumpFrame) cancelAnimationFrame(jumpFrame);
-    jumpFrame = 0;
-  }
-
-  function moveToward(scroller, targetIndex) {
-    const indexById = new Map(items.map((item, index) => [item.id, index]));
-    const turns = getRenderedTurns(scroller).filter((turn) =>
-      indexById.has(getTurnKey(turn)),
-    );
-    const rect = scroller.getBoundingClientRect();
-
-    if (turns.length === 0) {
-      scroller.scrollTop -= rect.height;
-      return;
-    }
-
-    const first = turns[0];
-    const last = turns[turns.length - 1];
-    if (targetIndex < indexById.get(getTurnKey(first))) {
-      scroller.scrollTop +=
-        Math.min(first.getBoundingClientRect().top - rect.bottom, 0) - 1;
-    } else {
-      scroller.scrollTop +=
-        Math.max(last.getBoundingClientRect().bottom - rect.top, 0) + 1;
-    }
-  }
-
   function clearHighlight() {
     window.clearTimeout(highlightTimer);
     highlightTimer = 0;
@@ -674,60 +812,252 @@
     }, HIGHLIGHT_HOLD);
   }
 
-  function getContentTop(scroller) {
-    const scrollerTop = scroller.getBoundingClientRect().top;
+  // ChatGPT keeps the transcript clear of its header fade with this padding.
+  function getTopInset(scroller) {
+    const rect = scroller.getBoundingClientRect();
+    const padding =
+      Number.parseFloat(getComputedStyle(scroller).scrollPaddingTop) || 0;
     const headerBottom =
       document.querySelector(HEADER_SELECTOR)?.getBoundingClientRect()
-        .bottom ?? scrollerTop;
-    return Math.max(scrollerTop, headerBottom);
+        .bottom ?? rect.top;
+    return Math.max(padding, headerBottom - rect.top);
   }
 
-  function selectItem(item) {
-    cancelJump();
-    setActiveItem(item.id);
-    lockedItemId = item.id;
+  // The transcript is virtualized: only turns near the viewport are in the
+  // DOM. Its React owner exposes the API ChatGPT uses for its own in-thread
+  // search, which positions unrendered turns from its layout in one step.
+  function getTurnListApi(scroller) {
+    const turn = scroller.querySelector(TURN_SELECTOR);
+    if (!turn) return null;
 
-    const request = jumpRequest;
-    const startedAt = performance.now();
-    let stableFrames = 0;
-
-    const step = () => {
-      jumpFrame = 0;
-      if (request !== jumpRequest) return;
-
-      const scroller = getScroller();
-      const targetIndex = items.findIndex(
-        (candidate) => candidate.id === item.id,
+    try {
+      const fiberKey = Object.keys(turn).find((key) =>
+        key.startsWith("__reactFiber$"),
       );
-      if (!scroller || targetIndex < 0) return;
-
-      const turn = findTurn(scroller, item.id);
-      if (turn) {
-        const target = turn.querySelector(BUBBLE_SELECTOR) || turn;
-        const delta =
-          target.getBoundingClientRect().top -
-          getContentTop(scroller) -
-          SCROLL_OFFSET;
-        const before = scroller.scrollTop;
-        if (Math.abs(delta) > 2) scroller.scrollTop = before + delta;
-        const settled =
-          Math.abs(delta) <= 2 || Math.abs(scroller.scrollTop - before) < 1;
-        stableFrames = settled ? stableFrames + 1 : 0;
-        if (stableFrames >= 3) {
-          if (target.matches(BUBBLE_SELECTOR)) highlightBubble(target);
-          return;
+      for (let fiber = fiberKey && turn[fiberKey]; fiber; fiber = fiber.return) {
+        for (
+          let hook = fiber.memoizedState;
+          hook && typeof hook === "object" && "next" in hook;
+          hook = hook.next
+        ) {
+          const api = hook.memoizedState;
+          if (
+            typeof api?.scrollToKey === "function" &&
+            typeof api.getEntryGeometry === "function" &&
+            api.getEntryGeometry(getTurnKey(turn))
+          ) {
+            return api;
+          }
         }
-      } else {
-        stableFrames = 0;
-        moveToward(scroller, targetIndex);
       }
+    } catch (error) {
+      console.warn(LOG_PREFIX, error);
+    }
 
-      if (performance.now() - startedAt < SEEK_TIMEOUT) {
-        jumpFrame = requestAnimationFrame(step);
+    if (!turnListWarningShown) {
+      turnListWarningShown = true;
+      console.warn(
+        LOG_PREFIX,
+        "Turn list API not found; jumping by scrolling instead.",
+      );
+    }
+    return null;
+  }
+
+  // The turn holding a message starts at the nearest ancestor that is a turn
+  // key. Turns load newest first, so no match means the message is in
+  // history that has not loaded yet.
+  function resolveTurnKey(api, id) {
+    const { mapping } = conversation;
+    for (let current = id; current; current = mapping?.[current]?.parent) {
+      if (api.getEntryGeometry(current)) return current;
+    }
+    return null;
+  }
+
+  function getJumpTarget(turn, id) {
+    return getTurnKey(turn) === id
+      ? turn
+      : (turn.querySelector(
+          `[${MESSAGE_IDS_ATTRIBUTE}~="${CSS.escape(id)}"]`,
+        ) ?? turn);
+  }
+
+  // Returns true once the target sits at the inset or cannot move further.
+  function alignTarget(scroller, target) {
+    const delta =
+      target.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top -
+      getTopInset(scroller);
+    if (Math.abs(delta) <= 1) return true;
+
+    const before = scroller.scrollTop;
+    scroller.scrollTop = before + delta;
+    return Math.abs(scroller.scrollTop - before) < 1;
+  }
+
+  function stepToward(scroller, id) {
+    const indexById = new Map(items.map((item, index) => [item.id, index]));
+    const anchors = getRenderedAnchors(
+      getRenderedTurns(scroller),
+      new Set(indexById.keys()),
+    );
+    const rect = scroller.getBoundingClientRect();
+
+    if (anchors.length === 0) {
+      scroller.scrollTop -= rect.height;
+      return;
+    }
+
+    const first = anchors[0];
+    const last = anchors[anchors.length - 1];
+    if (indexById.get(id) < indexById.get(first.id)) {
+      scroller.scrollTop +=
+        Math.min(first.element.getBoundingClientRect().top - rect.bottom, 0) -
+        1;
+    } else {
+      const lastTurn = last.element.closest(TURN_SELECTOR) ?? last.element;
+      scroller.scrollTop +=
+        Math.max(lastTurn.getBoundingClientRect().bottom - rect.top, 0) + 1;
+    }
+  }
+
+  const nextFrame = () =>
+    new Promise((resolve) => requestAnimationFrame(resolve));
+  const delay = (milliseconds) =>
+    new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+
+  function isHistoryComplete(api) {
+    return items.length > 0 && resolveTurnKey(api, items[0].id) !== null;
+  }
+
+  // Scrolls an unrendered turn to the inset from its position in the turn
+  // list layout, measured against any rendered turn.
+  function placeByGeometry(scroller, api, turnKey) {
+    const target = api.getEntryGeometry(turnKey);
+    if (!target) return false;
+
+    for (const turn of getKeyedTurns(scroller)) {
+      const reference = api.getEntryGeometry(getTurnKey(turn));
+      if (!reference) continue;
+      const top =
+        turn.getBoundingClientRect().top - reference.startPx + target.startPx;
+      scroller.scrollTop +=
+        top - scroller.getBoundingClientRect().top - getTopInset(scroller);
+      return true;
+    }
+    return false;
+  }
+
+  // After landing, turns around the target get measured for the first time,
+  // and ChatGPT compensates its scroll position for them, which shifts the
+  // target or pushes it out of the rendered range. It is kept at the inset
+  // until the transcript layout stays quiet, correcting each layout commit
+  // from a mutation callback before it paints.
+  async function jumpTo(id, signal) {
+    const startedAt = performance.now();
+    let api = null;
+    let turnKey = null;
+    let scrollFallback = false;
+    let settleStartedAt = 0;
+    let lastLayoutAt = 0;
+    let aligned = false;
+    let highlighted = false;
+
+    const settle = (scroller) => {
+      const target = findAnchorElement(scroller, id);
+      aligned = Boolean(target) && alignTarget(scroller, target);
+      if (!target) {
+        if (turnKey) placeByGeometry(scroller, api, turnKey);
+      } else if (aligned && !highlighted) {
+        highlighted = true;
+        const bubble = target.querySelector(BUBBLE_SELECTOR);
+        if (bubble) highlightBubble(bubble);
       }
     };
+    const layoutObserver = new MutationObserver(() => {
+      const scroller = getScroller();
+      if (signal.aborted || !scroller) return;
+      lastLayoutAt = performance.now();
+      settle(scroller);
+    });
+    const startSettling = (scroller) => {
+      settleStartedAt = performance.now();
+      lastLayoutAt = settleStartedAt;
+      layoutObserver.observe(scroller, {
+        attributes: true,
+        attributeFilter: ["style"],
+        childList: true,
+        subtree: true,
+      });
+    };
 
-    step();
+    try {
+      while (!signal.aborted && performance.now() - startedAt < SEEK_TIMEOUT) {
+        const scroller = getScroller();
+        if (!scroller) return;
+
+        if (!turnKey && !scrollFallback) {
+          api = getTurnListApi(scroller);
+          const key = api && resolveTurnKey(api, id);
+          const complete = api && isHistoryComplete(api);
+          if (!api || (!key && complete)) {
+            scrollFallback = true;
+          } else if (
+            key &&
+            (complete ||
+              api.getEntryGeometry(key).startPx >= scroller.clientHeight)
+          ) {
+            turnKey = key;
+            await Promise.race([
+              api.scrollToKey(key, (turn) => getJumpTarget(turn, id), {
+                align: "top",
+                viewportOffsetPx: getTopInset(scroller),
+                signal,
+              }),
+              delay(NATIVE_SCROLL_TIMEOUT),
+            ]);
+            startSettling(scroller);
+          } else {
+            // The entry is in history that has not loaded yet, or so close to
+            // its edge that landing there would load the next page under it.
+            scroller.scrollTop = 0;
+          }
+        } else if (scrollFallback && !findAnchorElement(scroller, id)) {
+          stepToward(scroller, id);
+        } else {
+          if (!settleStartedAt) startSettling(scroller);
+          settle(scroller);
+          const now = performance.now();
+          if (
+            (aligned && now - lastLayoutAt >= SETTLE_QUIET) ||
+            now - settleStartedAt >= SETTLE_TIMEOUT
+          ) {
+            return;
+          }
+        }
+        await nextFrame();
+      }
+    } finally {
+      layoutObserver.disconnect();
+    }
+  }
+
+  function cancelJump() {
+    jumpController?.abort();
+    jumpController = null;
+  }
+
+  function selectItem(id) {
+    cancelJump();
+    setActiveItem(id);
+    lockedItemId = id;
+
+    const controller = new AbortController();
+    jumpController = controller;
+    jumpTo(id, controller.signal).catch((error) => {
+      if (!controller.signal.aborted) console.error(LOG_PREFIX, error);
+    });
   }
 
   function renderView() {
@@ -744,12 +1074,17 @@
     const markerList = document.createElement("div");
     markerList.className = "ctoc-markers";
 
-    items.forEach((item) => {
+    items.forEach((item, index) => {
+      const label = getItemLabel(item, index);
       const marker = document.createElement("button");
       marker.type = "button";
       marker.className = "ctoc-marker";
-      marker.setAttribute("aria-label", item.label);
-      marker.addEventListener("click", () => selectItem(item));
+      marker.dataset.kind = item.kind;
+      marker.setAttribute(
+        "aria-label",
+        item.time ? `${formatTime(item.time)} ${label}` : label,
+      );
+      marker.addEventListener("click", () => selectItem(item.id));
       markerList.append(marker);
     });
 
@@ -764,16 +1099,23 @@
       menu.className = "ctoc-menu";
       menu.style.maxHeight = maxHeight;
 
-      items.forEach((item) => {
+      items.forEach((item, index) => {
         const listItem = document.createElement("li");
         const button = document.createElement("button");
         button.type = "button";
         button.className = "ctoc-item";
-        button.addEventListener("click", () => selectItem(item));
+        button.addEventListener("click", () => selectItem(item.id));
 
-        const label = document.createElement("div");
+        if (item.time) {
+          const time = document.createElement("span");
+          time.className = "ctoc-time";
+          time.textContent = formatTime(item.time);
+          button.append(time);
+        }
+
+        const label = document.createElement("span");
         label.className = "ctoc-label";
-        label.textContent = item.label;
+        label.textContent = getItemLabel(item, index);
         enableOverflowTitle(label);
 
         button.append(label);
@@ -799,26 +1141,33 @@
 
     const scroller = getScroller();
     if (!scroller) return;
+    const anchors = getRenderedAnchors(
+      getRenderedTurns(scroller),
+      new Set(items.map((item) => item.id)),
+    );
+    if (anchors.length === 0) return;
+
+    const atEnd =
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2;
+    if (atEnd) {
+      setActiveItem(anchors[anchors.length - 1].id);
+      return;
+    }
+
     const rect = scroller.getBoundingClientRect();
     const readingLine = rect.top + rect.height / 2;
-    const itemIds = new Set(items.map((item) => item.id));
-    const turns = getRenderedTurns(scroller).filter((turn) =>
-      itemIds.has(getTurnKey(turn)),
-    );
-
-    const lastTurn = turns[turns.length - 1];
-    const atEnd =
-      lastTurn &&
-      getTurnKey(lastTurn) === items[items.length - 1].id &&
-      lastTurn.getBoundingClientRect().bottom <= rect.bottom + 2;
-
-    let activeTurn = turns[0];
-    for (const turn of turns) {
-      if (turn.getBoundingClientRect().top > readingLine) break;
-      activeTurn = turn;
+    if (anchors[0].element.getBoundingClientRect().top > readingLine) {
+      const index = items.findIndex((item) => item.id === anchors[0].id);
+      setActiveItem(items[Math.max(index - 1, 0)].id);
+      return;
     }
-    if (atEnd) activeTurn = lastTurn;
-    setActiveItem(activeTurn ? getTurnKey(activeTurn) : items[0]?.id);
+
+    let active = anchors[0];
+    for (const anchor of anchors) {
+      if (anchor.element.getBoundingClientRect().top > readingLine) break;
+      active = anchor;
+    }
+    setActiveItem(active.id);
   }
 
   function scheduleActiveUpdate() {
@@ -830,6 +1179,9 @@
     const id = getConversationId();
     if (id === conversation.id) return false;
 
+    if (conversation.id?.startsWith(LOCAL_OWNER_PREFIX) && id) {
+      ownerAliases.set(conversation.id, id);
+    }
     window.clearTimeout(conversation.refetchTimer);
     conversation = createConversationState(id);
     activeItemId = null;
@@ -855,7 +1207,6 @@
       return;
     }
 
-    resolveLocalOwners(scroller);
     const turns = getRenderedTurns(scroller);
     collectRenderedTurns(turns);
     const nextItems = buildItems(turns);
@@ -868,7 +1219,10 @@
     ensureRoot();
     positionRoot();
     const signature = items
-      .map((item) => `${item.id}:${item.label}`)
+      .map(
+        (item, index) =>
+          `${item.id}:${item.kind}:${item.time}:${getItemLabel(item, index)}`,
+      )
       .join("|");
     if (signature !== renderedSignature) {
       renderedSignature = signature;
